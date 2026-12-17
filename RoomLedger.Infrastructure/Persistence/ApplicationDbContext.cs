@@ -63,19 +63,44 @@ public class ApplicationDbContext : DbContext, IApplicationDbContext
     {
         base.OnModelCreating(modelBuilder);
 
-        modelBuilder.Entity<ElectricityAccount>(entity =>
+        // Map every table's primary key column from "Id" to "<Entity>Id"
+        MapPrimaryKey<User>(modelBuilder, "UserId");
+        MapPrimaryKey<RefreshToken>(modelBuilder, "RefreshTokenId");
+        MapPrimaryKey<OtpCode>(modelBuilder, "OtpCodeId");
+        MapPrimaryKey<Group>(modelBuilder, "GroupId");
+        MapPrimaryKey<GroupMember>(modelBuilder, "GroupMemberId");
+        MapPrimaryKey<IouExpense>(modelBuilder, "IouExpenseId");
+        MapPrimaryKey<IouExpenseShare>(modelBuilder, "IouExpenseShareId");
+        MapPrimaryKey<IouParticipant>(modelBuilder, "IouParticipantId");
+        MapPrimaryKey<IouSettlement>(modelBuilder, "IouSettlementId");
+        MapPrimaryKey<Settlement>(modelBuilder, "SettlementId");
+        MapPrimaryKey<RecurringBill>(modelBuilder, "RecurringBillId");
+        MapPrimaryKey<BillSplit>(modelBuilder, "BillSplitId");
+        MapPrimaryKey<PoolContribution>(modelBuilder, "PoolContributionId");
+        MapPrimaryKey<PoolExpense>(modelBuilder, "PoolExpenseId");
+        MapPrimaryKey<ExpenseItem>(modelBuilder, "ExpenseItemId");
+        MapPrimaryKey<ExpenseCategory>(modelBuilder, "ExpenseCategoryId");
+        MapPrimaryKey<AuditLog>(modelBuilder, "AuditLogId");
+        MapPrimaryKey<IouItem>(modelBuilder, "IouItemId");
+        MapPrimaryKey<IouItemAssignment>(modelBuilder, "IouItemAssignmentId");
+        MapPrimaryKey<Notification>(modelBuilder, "NotificationId");
+        MapPrimaryKey<EmailTemplate>(modelBuilder, "EmailTemplateId");
+        MapPrimaryKey<UserPushSubscription>(modelBuilder, "UserPushSubscriptionId");
+        MapPrimaryKey<ElectricityAccount>(modelBuilder, "ElectricityAccountId");
+        MapPrimaryKey<ElectricityBill>(modelBuilder, "ElectricityBillId");
+        MapPrimaryKey<ElectricityCheckLog>(modelBuilder, "ElectricityCheckLogId");
+        MapPrimaryKey<PaymentTransaction>(modelBuilder, "PaymentTransactionId");
+
+        // Standardize FK column names to "<Role>UserId" while preserving C# property names
+        modelBuilder.Entity<IouExpense>(entity =>
         {
-            entity.Property(e => e.Id).HasColumnName("ElectricityAccountId");
+            entity.Property(e => e.PaidById).HasColumnName("PaidByUserId");
         });
 
-        modelBuilder.Entity<ElectricityBill>(entity =>
+        modelBuilder.Entity<IouSettlement>(entity =>
         {
-            entity.Property(e => e.Id).HasColumnName("ElectricityBillId");
-        });
-
-        modelBuilder.Entity<ElectricityCheckLog>(entity =>
-        {
-            entity.Property(e => e.Id).HasColumnName("ElectricityCheckLogId");
+            entity.Property(e => e.PayerId).HasColumnName("PayerUserId");
+            entity.Property(e => e.PayeeId).HasColumnName("PayeeUserId");
         });
 
         modelBuilder.Entity<PaymentTransaction>(entity =>
@@ -85,6 +110,15 @@ public class ApplicationDbContext : DbContext, IApplicationDbContext
             entity.Property(e => e.Amount).HasPrecision(18, 2);
             entity.HasOne(e => e.Group).WithMany().HasForeignKey(e => e.GroupId).OnDelete(DeleteBehavior.Restrict);
             entity.HasOne(e => e.PayerUser).WithMany().HasForeignKey(e => e.PayerUserId).OnDelete(DeleteBehavior.Restrict);
+        });
+    }
+
+    private static void MapPrimaryKey<TEntity>(ModelBuilder modelBuilder, string columnName)
+        where TEntity : class
+    {
+        modelBuilder.Entity<TEntity>(entity =>
+        {
+            entity.Property<int>("Id").HasColumnName(columnName);
         });
     }
 }
