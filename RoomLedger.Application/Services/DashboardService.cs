@@ -48,6 +48,14 @@ public class DashboardService
         var poolBalance = Math.Max(0, contributed - spent);
 
         var selectedDate = !string.IsNullOrWhiteSpace(month) && DateOnly.TryParseExact(month + "-01", "yyyy-MM-dd", out var parsedDate) ? parsedDate : DateOnly.FromDateTime(now);
+        var selectedMonthKey = selectedDate.ToString("yyyy-MM");
+        var monthlyTargetRow = await _db.PoolMonthlyTargets
+            .AsNoTracking()
+            .FirstOrDefaultAsync(t => t.GroupId == groupId && t.PeriodMonth == selectedMonthKey);
+        if (monthlyTargetRow != null)
+        {
+            monthlyPoolTarget = monthlyTargetRow.BaseTarget + monthlyTargetRow.AdditionalTarget;
+        }
         var isFilteringSpecificMonth = !string.IsNullOrWhiteSpace(month) && !month.Equals("all", StringComparison.OrdinalIgnoreCase);
 
         var poolSpentThisMonth = allExpenses.Where(e => e.ExpenseDate.Year == selectedDate.Year && e.ExpenseDate.Month == selectedDate.Month).Sum(e => e.TotalAmount);

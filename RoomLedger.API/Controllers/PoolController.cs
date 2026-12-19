@@ -123,6 +123,21 @@ public class PoolController : ControllerBase
         return ok ? Ok(new { message = msg }) : BadRequest(new { message = msg });
     }
 
+    [HttpPut("contributions/{contributionId:int}")]
+    public async Task<IActionResult> EditContribution(int groupId, int contributionId, EditPoolContributionDto dto)
+    {
+        var (ok, msg) = await _pool.EditContributionAsync(groupId, Me, contributionId, dto);
+        return ok ? Ok(new { message = msg }) : BadRequest(new { message = msg });
+    }
+
+    [HttpPost("contributions/{contributionId:int}/delete")]
+    [HttpDelete("contributions/{contributionId:int}")]
+    public async Task<IActionResult> DeleteContribution(int groupId, int contributionId, [FromBody] VoidDto dto)
+    {
+        var (ok, msg) = await _pool.DeleteContributionAsync(groupId, Me, contributionId, dto);
+        return ok ? Ok(new { message = msg }) : BadRequest(new { message = msg });
+    }
+
     [HttpPost("shares")]
     public async Task<IActionResult> SetShares(int groupId, SetSharesDto dto)
     {
@@ -133,8 +148,22 @@ public class PoolController : ControllerBase
     [HttpPut("target")]
     public async Task<IActionResult> SetTarget(int groupId, SetTargetDto dto)
     {
-        var (ok, msg) = await _pool.SetTargetAsync(groupId, Me, dto.MonthlyPoolTarget);
+        var (ok, msg) = await _pool.SetTargetAsync(groupId, Me, dto);
         return ok ? Ok(new { message = msg }) : BadRequest(new { message = msg });
+    }
+
+    [HttpPut("members/{groupMemberId:int}/status")]
+    public async Task<IActionResult> SetMemberMonthlyStatus(int groupId, int groupMemberId, SetMonthlyMemberStatusDto dto)
+    {
+        var (ok, msg) = await _pool.SetMemberMonthlyStatusAsync(groupId, Me, groupMemberId, dto);
+        return ok ? Ok(new { message = msg }) : BadRequest(new { message = msg });
+    }
+
+    [HttpPost("members/{groupMemberId:int}/additional-pay")]
+    public async Task<IActionResult> AddAdditionalPayment(int groupId, int groupMemberId, AdditionalPoolPaymentDto dto)
+    {
+        var (ok, msg, result) = await _pool.AddAdditionalPaymentAsync(groupId, Me, groupMemberId, dto);
+        return ok ? Ok(new { message = msg, data = result }) : BadRequest(new { message = msg });
     }
 
     [HttpGet("history")]

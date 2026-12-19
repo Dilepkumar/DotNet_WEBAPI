@@ -18,6 +18,8 @@ public interface IApplicationDbContext
     DbSet<RecurringBill> RecurringBills { get; }
     DbSet<BillSplit> BillSplits { get; }
     DbSet<PoolContribution> PoolContributions { get; }
+    DbSet<PoolMonthlyTarget> PoolMonthlyTargets { get; }
+    DbSet<PoolMonthlyMember> PoolMonthlyMembers { get; }
     DbSet<PoolExpense> PoolExpenses { get; }
     DbSet<ExpenseItem> ExpenseItems { get; }
     DbSet<ExpenseCategory> ExpenseCategories { get; }

@@ -36,7 +36,7 @@ public class PoolService
 
         // Only Admin can auto-approve when AutoApprove is requested. Regular member contributions always require admin approval.
         var shouldApprove = isAdmin && dto.AutoApprove;
-        var currentMonth = IndianTime.CurrentMonth;
+        var currentMonth = NormalizePeriodMonth(dto.PeriodMonth);
         var today = IndianTime.Today;
         var note = !string.IsNullOrWhiteSpace(dto.Message) ? dto.Message.Trim() : dto.TransactionRef?.Trim();
 
@@ -57,11 +57,17 @@ public class PoolService
             totalAdded = perPersonAmount * count;
         }
 
-        // Target Validation: If a MonthlyPoolTarget is configured, contributions for this month cannot exceed it!
+        // Target Validation: validate against this month's effective target (BaseTarget + AdditionalTarget)
         var group = await _db.Groups.FindAsync(groupId);
-        if (group != null && group.MonthlyPoolTarget > 0)
+        var monthlyTargetRow = await _db.PoolMonthlyTargets
+            .AsNoTracking()
+            .FirstOrDefaultAsync(t => t.GroupId == groupId && t.PeriodMonth == currentMonth);
+        var target = monthlyTargetRow != null
+            ? monthlyTargetRow.BaseTarget + monthlyTargetRow.AdditionalTarget
+            : (group?.MonthlyPoolTarget ?? 0m);
+
+        if (target > 0)
         {
-            var target = group.MonthlyPoolTarget;
             var currentMonthContribs = await _db.PoolContributions
                 .Where(c => c.GroupId == groupId && c.Status == ContributionStatus.Approved && c.PeriodMonth == currentMonth)
                 .SumAsync(c => (decimal?)c.Amount) ?? 0m;
@@ -685,6 +691,15 @@ public class PoolService
             endOfMonth = startOfMonth.Value.AddMonths(1).AddDays(-1);
         }
 
+        // Resolve month-wise BaseTarget + AdditionalTarget (falls back to Group.MonthlyPoolTarget)
+        var monthlyTargetRow = !isAllTime
+            ? await _db.PoolMonthlyTargets.AsNoTracking()
+                .FirstOrDefaultAsync(t => t.GroupId == groupId && t.PeriodMonth == selectedMonth)
+            : null;
+        var baseMonthlyTarget = monthlyTargetRow?.BaseTarget ?? target;
+        var additionalMonthlyTarget = monthlyTargetRow?.AdditionalTarget ?? 0m;
+        target = baseMonthlyTarget + additionalMonthlyTarget;
+
         // Opening carryover balance entering this month (contributions before this month minus expenses before this month)
         decimal openingCarryover = 0m;
         if (startOfMonth.HasValue)
@@ -753,6 +768,7 @@ public class PoolService
             .Where(m => m.GroupId == groupId && m.Status == MemberStatus.Active)
             .Select(m => new
             {
+                GroupMemberId = m.Id,
                 m.UserId,
                 m.MonthlyPoolShare,
                 m.Role,
@@ -765,7 +781,66 @@ public class PoolService
             .Where(u => realUserIds.Contains(u.Id))
             .ToDictionaryAsync(u => u.Id, u => u.FullName);
 
-        var memberIds = members.Select(m => m.UserId).ToList();
+        // Month-wise member statuses (carry-forward IsActiveForMonth from latest prior month if not yet snapshotted)
+        var monthMemberRows = new List<PoolMonthlyMember>();
+        var priorMemberRows = new List<PoolMonthlyMember>();
+        if (!isAllTime)
+        {
+            monthMemberRows = await _db.PoolMonthlyMembers
+                .AsNoTracking()
+                .Where(mm => mm.GroupId == groupId && mm.PeriodMonth == selectedMonth)
+                .ToListAsync();
+
+            var missingMemberIds = members
+                .Select(m => m.GroupMemberId)
+                .Where(id => monthMemberRows.All(r => r.GroupMemberId != id))
+                .ToList();
+
+            if (missingMemberIds.Count > 0)
+            {
+                priorMemberRows = await _db.PoolMonthlyMembers
+                    .AsNoTracking()
+                    .Where(mm => mm.GroupId == groupId
+                              && missingMemberIds.Contains(mm.GroupMemberId)
+                              && string.Compare(mm.PeriodMonth, selectedMonth) < 0)
+                    .ToListAsync();
+            }
+        }
+
+        var monthMemberMap = monthMemberRows.ToDictionary(r => r.GroupMemberId);
+        var priorStatusMap = priorMemberRows
+            .GroupBy(r => r.GroupMemberId)
+            .ToDictionary(g => g.Key, g => g.OrderByDescending(x => x.PeriodMonth).First().IsActiveForMonth);
+
+        var hasMonthWideConfig = !isAllTime && (monthlyTargetRow != null || monthMemberRows.Count > 0 || priorStatusMap.Values.Any(active => !active));
+        var activeFlagMap = members.ToDictionary(
+            m => m.GroupMemberId,
+            m => isAllTime
+                ? true
+                : (monthMemberMap.TryGetValue(m.GroupMemberId, out var cur)
+                    ? cur.IsActiveForMonth
+                    : (priorStatusMap.TryGetValue(m.GroupMemberId, out var priorActive) ? priorActive : true)));
+
+        var activeGroupMembersOrdered = members
+            .Where(m => activeFlagMap[m.GroupMemberId])
+            .OrderBy(m => m.GroupMemberId)
+            .ToList();
+
+        var computedBaseShares = new Dictionary<int, decimal>();
+        if (hasMonthWideConfig && activeGroupMembersOrdered.Count > 0)
+        {
+            var evenShare = Math.Round(baseMonthlyTarget / activeGroupMembersOrdered.Count, 2, MidpointRounding.AwayFromZero);
+            decimal running = 0m;
+            for (int i = 0; i < activeGroupMembersOrdered.Count; i++)
+            {
+                var share = (i == activeGroupMembersOrdered.Count - 1)
+                    ? Math.Round(baseMonthlyTarget - running, 2, MidpointRounding.AwayFromZero)
+                    : evenShare;
+                if (share < 0m) share = 0m;
+                computedBaseShares[activeGroupMembersOrdered[i].GroupMemberId] = share;
+                running += share;
+            }
+        }
 
         // Selected month's contributions per member
         var monthSumsQuery = _db.PoolContributions
@@ -796,18 +871,47 @@ public class PoolService
             var contributedThisMonth = Math.Round(rawContributed, 2);
             var rawPendingApproval = pendingMonthSums.GetValueOrDefault(m.UserId);
             var pendingApprovalAmount = Math.Round(rawPendingApproval, 2);
-            var expected = Math.Round(m.MonthlyPoolShare > 0
-                ? m.MonthlyPoolShare
-                : (members.Count > 0 ? (decimal)target / members.Count : 0m), 2);
-            var pendingAmount = Math.Round(Math.Max(0, expected - contributedThisMonth), 2);
+
+            var isActiveForMonth = activeFlagMap[m.GroupMemberId];
+            decimal baseShare;
+            decimal additionalShare = 0m;
+
+            if (!isActiveForMonth)
+            {
+                baseShare = 0m;
+                additionalShare = monthMemberMap.TryGetValue(m.GroupMemberId, out var inactiveRow)
+                    ? Math.Round(inactiveRow.AdditionalShare, 2) : 0m;
+            }
+            else if (monthMemberMap.TryGetValue(m.GroupMemberId, out var snapRow) && monthlyTargetRow != null)
+            {
+                baseShare = Math.Round(snapRow.BaseShare, 2);
+                additionalShare = Math.Round(snapRow.AdditionalShare, 2);
+            }
+            else if (hasMonthWideConfig)
+            {
+                baseShare = computedBaseShares.GetValueOrDefault(m.GroupMemberId, 0m);
+                additionalShare = monthMemberMap.TryGetValue(m.GroupMemberId, out var partialRow)
+                    ? Math.Round(partialRow.AdditionalShare, 2) : 0m;
+            }
+            else
+            {
+                baseShare = Math.Round(m.MonthlyPoolShare > 0 ? m.MonthlyPoolShare : (members.Count > 0 ? (decimal)target / members.Count : 0m), 2);
+            }
+
+            var expected = Math.Round(isActiveForMonth ? baseShare + additionalShare : 0m, 2);
+            var pendingAmount = isActiveForMonth ? Math.Round(Math.Max(0, expected - contributedThisMonth), 2) : 0m;
 
             return new
             {
+                groupMemberId = m.GroupMemberId,
                 userId = m.UserId,
                 userName = m.IsAlias ? (m.AliasName ?? "Unknown") : nameMap.GetValueOrDefault(m.UserId, "Unknown"),
                 contributedThisMonth,
+                baseShare,
+                additionalShare,
                 expectedThisMonth = expected,
-                hasPaidTarget = expected > 0 && contributedThisMonth >= expected,
+                isActiveForMonth,
+                hasPaidTarget = isActiveForMonth && expected > 0 && contributedThisMonth >= expected,
                 pendingAmount,
                 pendingApprovalAmount,
                 hasPendingApproval = pendingApprovalAmount > 0,
@@ -815,25 +919,31 @@ public class PoolService
                 role = m.Role.ToString(),
                 isAdmin = m.Role == MemberRole.Admin
             };
-        }).OrderBy(m => m.hasPaidTarget ? 1 : 0).ThenByDescending(m => m.pendingAmount).ThenBy(m => m.userName).ToList();
+        })
+        .OrderBy(m => m.isActiveForMonth ? 0 : 1)
+        .ThenBy(m => m.hasPaidTarget ? 1 : 0)
+        .ThenByDescending(m => m.pendingAmount)
+        .ThenBy(m => m.userName)
+        .ToList();
+
+        var activeMembersCount = memberStatuses.Count(m => m.isActiveForMonth);
+        var inactiveMembersCount = memberStatuses.Count(m => !m.isActiveForMonth);
 
         // Recent contributions — PoolContribution HAS a User nav, so use it directly
         var recentContribs = await _db.PoolContributions
-             .Where(c => c.GroupId == groupId)
-             .OrderByDescending(c => c.ContributedOn).ThenByDescending(c => c.Id).Take(15)
+             .Where(c => c.GroupId == groupId).OrderByDescending(c => c.ContributedOn).ThenByDescending(c => c.Id).Take(15)
              .Select(c => new
              {
                  id = "c" + c.Id,
                  type = "Contribution",
                  description = !string.IsNullOrWhiteSpace(c.Message)
-                     ? c.Message
-                     : ("Pool contribution" + (c.TransactionRef != null ? $" ({c.TransactionRef})" : "")),
+                     ? c.Message : ("Pool contribution" + (c.TransactionRef != null ? $" ({c.TransactionRef})" : "")),
                  userName = c.User.FullName,
                  date = c.CreatedAt.ToString("o"),
                  amount = c.Amount,
                  status = c.Status.ToString(),
-                 approvedBy = c.ApprovedByUserId == null ? null
-                     : _db.Users.Where(u => u.Id == c.ApprovedByUserId).Select(u => u.FullName).FirstOrDefault(),
+                 contributionType = c.ContributionType ?? "Regular",
+                 approvedBy = c.ApprovedByUserId == null ? null : _db.Users.Where(u => u.Id == c.ApprovedByUserId).Select(u => u.FullName).FirstOrDefault(),
                  rejectReason = c.RejectReason
              }).ToListAsync();
 
@@ -923,6 +1033,7 @@ public class PoolService
             receiptUrl = (string?)null,
             category = (string?)null,
             isReimbursed = true,
+            contributionType = (string?)c.contributionType,
             items = (object?)null
         })
         .Concat(recentExpenses.Select(e => new
@@ -942,6 +1053,7 @@ public class PoolService
             e.receiptUrl,
             e.category,
             e.isReimbursed,
+            contributionType = (string?)null,
             items = (object?)e.items
         }))
         .OrderByDescending(t => t.date).Take(20).ToList();
@@ -985,9 +1097,7 @@ public class PoolService
                         itemName = ig.Key,
                         total = ig.Sum(i => i.Amount),
                         count = ig.Count()
-                    })
-                    .OrderByDescending(i => i.total)
-                    .ToList();
+                    }).OrderByDescending(i => i.total).ToList();
 
                 return new
                 {
@@ -1039,8 +1149,7 @@ public class PoolService
                     i.ItemName,
                     i.Amount
                 }).ToList()
-            })
-            .ToListAsync();
+            }).ToListAsync();
 
         // Out-of-Pocket Reimbursement Summary
         var outOfPocketSummary = oopExpenses
@@ -1145,6 +1254,10 @@ public class PoolService
 
             // Selected Month Budget & Spending (Scenario 2: Fixed Monthly Cycle)
             monthlyTarget = target,
+            baseMonthlyTarget,
+            additionalMonthlyTarget,
+            activeMembersCount,
+            inactiveMembersCount,
             remainingTarget = target > 0 ? Math.Max(0, target - monthContributions) : 0m,
             monthContributions,
             monthSpent,
@@ -1219,6 +1332,175 @@ public class PoolService
         await _audit.LogAsync("PoolContribution", c.Id, "Reject", null, new { c.Amount, c.UserId }, adminId, dto.Reason);
         return (true, "Contribution rejected");
     }
+
+    public async Task<(bool ok, string message)> EditContributionAsync(int groupId, int adminId, int contributionId, EditPoolContributionDto dto)
+    {
+        if (!await IsAdminAsync(groupId, adminId))
+            return (false, "Only group Admin can edit pool contributions");
+        if (dto.Amount <= 0)
+            return (false, "Amount must be greater than zero");
+
+        var c = await _db.PoolContributions.FirstOrDefaultAsync(x => x.Id == contributionId && x.GroupId == groupId && x.Status == ContributionStatus.Approved);
+        if (c == null)
+            return (false, "Contribution not found");
+
+        // Enforce: only the last recorded approved pool contribution can be edited
+        var latestContrib = await _db.PoolContributions
+            .Where(x => x.GroupId == groupId && x.Status == ContributionStatus.Approved)
+            .OrderByDescending(x => x.CreatedAt).ThenByDescending(x => x.Id).FirstOrDefaultAsync();
+
+        if (latestContrib == null || latestContrib.Id != contributionId)
+            return (false, "Only the last recorded pool contribution can be edited. Earlier transactions are locked to preserve ledger integrity.");
+
+        var oldAmount = c.Amount;
+        var newAmount = Math.Round(dto.Amount, 2, MidpointRounding.AwayFromZero);
+        var delta = newAmount - oldAmount;
+        var periodMonth = !string.IsNullOrWhiteSpace(c.PeriodMonth) ? c.PeriodMonth : IndianTime.CurrentMonth;
+        var isAdditional = string.Equals(c.ContributionType, "Additional", StringComparison.OrdinalIgnoreCase);
+
+        var oldSnapshot = new
+        {
+            c.Amount,
+            ContributedOn = c.ContributedOn.ToString("yyyy-MM-dd"),
+            c.Message,
+            c.ContributionType
+        };
+
+        if (isAdditional)
+        {
+            // Keep monthly AdditionalTarget and member AdditionalShare in sync with the edited +Pay amount
+            if (delta != 0m)
+            {
+                var targetRow = await _db.PoolMonthlyTargets.FirstOrDefaultAsync(t => t.GroupId == groupId && t.PeriodMonth == periodMonth);
+                if (targetRow != null)
+                {
+                    targetRow.AdditionalTarget = Math.Max(0m, Math.Round(targetRow.AdditionalTarget + delta, 2, MidpointRounding.AwayFromZero));
+                    targetRow.UpdatedByUserId = adminId;
+                    targetRow.UpdatedAt = IndianTime.Now;
+                }
+
+                var memberRow = await _db.PoolMonthlyMembers.Where(m => m.GroupId == groupId && m.PeriodMonth == periodMonth && m.UserId == c.UserId)
+                    .OrderByDescending(m => m.AdditionalShare).FirstOrDefaultAsync();
+                if (memberRow != null)
+                {
+                    memberRow.AdditionalShare = Math.Max(0m, Math.Round(memberRow.AdditionalShare + delta, 2, MidpointRounding.AwayFromZero));
+                    memberRow.UpdatedByUserId = adminId;
+                    memberRow.UpdatedAt = IndianTime.Now;
+                }
+            }
+        }
+        else if (delta > 0m)
+        {
+            // Regular contribution cannot push the month past its effective monthly target
+            var group = await _db.Groups.AsNoTracking().FirstOrDefaultAsync(g => g.Id == groupId);
+            var targetRow = await _db.PoolMonthlyTargets.AsNoTracking().FirstOrDefaultAsync(t => t.GroupId == groupId && t.PeriodMonth == periodMonth);
+            var effectiveTarget = targetRow != null ? targetRow.BaseTarget + targetRow.AdditionalTarget : (group?.MonthlyPoolTarget ?? 0m);
+
+            if (effectiveTarget > 0m)
+            {
+                var otherTotal = await _db.PoolContributions
+                    .Where(x => x.GroupId == groupId && x.Status == ContributionStatus.Approved && x.PeriodMonth == periodMonth && x.Id != c.Id)
+                    .SumAsync(x => (decimal?)x.Amount) ?? 0m;
+
+                if (otherTotal + newAmount > effectiveTarget)
+                {
+                    var maxAllowed = Math.Max(0m, effectiveTarget - otherTotal);
+                    return (false, $"Updated amount exceeds the monthly target of ₹{effectiveTarget:N0}. Maximum allowed is ₹{maxAllowed:N0} (or use +Pay to raise the target).");
+                }
+            }
+        }
+
+        c.Amount = newAmount;
+        if (!string.IsNullOrWhiteSpace(dto.ContributedOn) && DateOnly.TryParse(dto.ContributedOn, out var parsedDate))
+        {
+            c.ContributedOn = parsedDate;
+        }
+        if (dto.Message != null)
+        {
+            var trimmed = dto.Message.Trim();
+            c.Message = string.IsNullOrWhiteSpace(trimmed) ? null : trimmed;
+        }
+
+        await _db.SaveChangesAsync();
+
+        await _audit.LogAsync("PoolContribution", c.Id, "Edit", oldSnapshot, new
+        {
+            c.Amount,
+            ContributedOn = c.ContributedOn.ToString("yyyy-MM-dd"),
+            c.Message,
+            c.ContributionType
+        }, adminId, string.IsNullOrWhiteSpace(dto.Reason) ? "Admin edited pool contribution" : dto.Reason.Trim());
+
+        return (true, isAdditional
+            ? $"Additional (+Pay) contribution updated to ₹{newAmount:N0} — monthly target adjusted automatically"
+            : $"Pool contribution updated to ₹{newAmount:N0}");
+    }
+
+    public async Task<(bool ok, string message)> DeleteContributionAsync(int groupId, int adminId, int contributionId, VoidDto dto)
+    {
+        if (string.IsNullOrWhiteSpace(dto.Reason))
+            return (false, "Reason is required");
+        if (!await IsAdminAsync(groupId, adminId))
+            return (false, "Only group Admin can delete pool contributions");
+
+        var c = await _db.PoolContributions.FirstOrDefaultAsync(x => x.Id == contributionId && x.GroupId == groupId && x.Status == ContributionStatus.Approved);
+        if (c == null)
+            return (false, "Contribution not found");
+
+        // Enforce: only the last recorded approved pool contribution can be deleted
+        var latestContrib = await _db.PoolContributions
+            .Where(x => x.GroupId == groupId && x.Status == ContributionStatus.Approved)
+            .OrderByDescending(x => x.CreatedAt)
+            .ThenByDescending(x => x.Id)
+            .FirstOrDefaultAsync();
+
+        if (latestContrib == null || latestContrib.Id != contributionId)
+            return (false, "Only the last recorded pool contribution can be deleted. Earlier transactions are locked to preserve ledger integrity.");
+
+        var isAdditional = string.Equals(c.ContributionType, "Additional", StringComparison.OrdinalIgnoreCase);
+        var periodMonth = !string.IsNullOrWhiteSpace(c.PeriodMonth) ? c.PeriodMonth : IndianTime.CurrentMonth;
+        var oldSnapshot = new
+        {
+            c.Id,
+            c.UserId,
+            c.Amount,
+            ContributedOn = c.ContributedOn.ToString("yyyy-MM-dd"),
+            c.PeriodMonth,
+            c.Message,
+            c.TransactionRef,
+            c.ContributionType
+        };
+
+        if (isAdditional)
+        {
+            var targetRow = await _db.PoolMonthlyTargets.FirstOrDefaultAsync(t => t.GroupId == groupId && t.PeriodMonth == periodMonth);
+            if (targetRow != null)
+            {
+                targetRow.AdditionalTarget = Math.Max(0m, Math.Round(targetRow.AdditionalTarget - c.Amount, 2, MidpointRounding.AwayFromZero));
+                targetRow.UpdatedByUserId = adminId;
+                targetRow.UpdatedAt = IndianTime.Now;
+            }
+
+            var memberRow = await _db.PoolMonthlyMembers
+                .Where(m => m.GroupId == groupId && m.PeriodMonth == periodMonth && m.UserId == c.UserId)
+                .OrderByDescending(m => m.AdditionalShare)
+                .FirstOrDefaultAsync();
+            if (memberRow != null)
+            {
+                memberRow.AdditionalShare = Math.Max(0m, Math.Round(memberRow.AdditionalShare - c.Amount, 2, MidpointRounding.AwayFromZero));
+                memberRow.UpdatedByUserId = adminId;
+                memberRow.UpdatedAt = IndianTime.Now;
+            }
+        }
+
+        _db.PoolContributions.Remove(c);
+        await _db.SaveChangesAsync();
+
+        await _audit.LogAsync("PoolContribution", oldSnapshot.Id, "Delete", oldSnapshot, null, adminId, dto.Reason.Trim());
+        return (true, isAdditional
+            ? $"Additional (+Pay) contribution of ₹{oldSnapshot.Amount:N0} deleted — monthly target & balance updated"
+            : $"Pool contribution of ₹{oldSnapshot.Amount:N0} deleted — balance updated");
+    }
     public async Task<(bool ok, string message)> SetSharesAsync(int groupId, int adminId, SetSharesDto dto)
     {
         if (!await IsAdminAsync(groupId, adminId)) return (false, "Only group Admin can set shares");
@@ -1255,31 +1537,311 @@ public class PoolService
         await _db.SaveChangesAsync();
         return (true, "Shares updated");
     }
-    public async Task<(bool ok, string message)> SetTargetAsync(int groupId, int adminId, decimal target)
+    public async Task<(bool ok, string message)> SetTargetAsync(int groupId, int adminId, SetTargetDto dto)
     {
         if (!await IsAdminAsync(groupId, adminId)) return (false, "Only group Admin can set the target");
-        if (target < 0) return (false, "Target cannot be negative");
+        if (dto.MonthlyPoolTarget < 0) return (false, "Target cannot be negative");
+
         var g = await _db.Groups.FirstOrDefaultAsync(x => x.Id == groupId);
         if (g == null) return (false, "Group not found");
-        g.MonthlyPoolTarget = target;
 
-        // Distribute target equally to all active members
-        var activeMembers = await _db.GroupMembers
-            .Where(m => m.GroupId == groupId && m.Status == MemberStatus.Active)
-            .ToListAsync();
+        var periodMonth = NormalizePeriodMonth(dto.PeriodMonth);
+        var (targetRow, monthMembers) = await GetOrCreateMonthlySnapshotAsync(groupId, periodMonth, adminId, g.MonthlyPoolTarget);
 
-        if (activeMembers.Count > 0)
+        var oldState = new
         {
-            var sharePerMember = Math.Round(target / activeMembers.Count, 2);
-            foreach (var m in activeMembers)
+            periodMonth,
+            baseTarget = targetRow.BaseTarget,
+            additionalTarget = targetRow.AdditionalTarget,
+            activeGroupMemberIds = monthMembers.Where(m => m.IsActiveForMonth).Select(m => m.GroupMemberId).ToList()
+        };
+
+        // Apply month-wise active/inactive selection if provided
+        if (dto.ActiveGroupMemberIds != null)
+        {
+            var activeSet = dto.ActiveGroupMemberIds.ToHashSet();
+            foreach (var mm in monthMembers)
             {
-                m.MonthlyPoolShare = sharePerMember;
+                mm.IsActiveForMonth = activeSet.Contains(mm.GroupMemberId);
+                mm.UpdatedByUserId = adminId;
+                mm.UpdatedAt = IndianTime.Now;
             }
         }
 
+        var activeMembers = monthMembers.Where(m => m.IsActiveForMonth).ToList();
+        if (dto.MonthlyPoolTarget > 0 && activeMembers.Count == 0)
+        {
+            return (false, "Select at least one active member for this month when the target is greater than zero.");
+        }
+
+        targetRow.BaseTarget = dto.MonthlyPoolTarget;
+        targetRow.UpdatedByUserId = adminId;
+        targetRow.UpdatedAt = IndianTime.Now;
+
+        // Recalculate ONLY BaseShare across active members (AdditionalShare & AdditionalTarget stay preserved!)
+        RecalculateBaseShares(targetRow.BaseTarget, monthMembers);
+
+        // Best practice: only update the group's default target when editing the current or a future month
+        if (string.CompareOrdinal(periodMonth, IndianTime.CurrentMonth) >= 0)
+        {
+            g.MonthlyPoolTarget = dto.MonthlyPoolTarget;
+        }
+
         await _db.SaveChangesAsync();
-        var perMember = activeMembers.Count > 0 ? Math.Round(target / activeMembers.Count, 2) : 0m;
-        return (true, $"Monthly target set to ₹{target:N0} (₹{perMember:N0}/member)");
+
+        var newEffective = targetRow.BaseTarget + targetRow.AdditionalTarget;
+        await _audit.LogAsync("PoolMonthlyTarget", targetRow.Id, "SetTarget", oldState, new
+        {
+            periodMonth,
+            baseTarget = targetRow.BaseTarget,
+            additionalTarget = targetRow.AdditionalTarget,
+            effectiveTarget = newEffective,
+            activeGroupMemberIds = activeMembers.Select(m => m.GroupMemberId).ToList()
+        }, adminId, $"Updated monthly pool target for {periodMonth}");
+
+        var perMember = activeMembers.Count > 0 ? Math.Round(targetRow.BaseTarget / activeMembers.Count, 2, MidpointRounding.AwayFromZero) : 0m;
+        var extraNote = targetRow.AdditionalTarget > 0 ? $" (+₹{targetRow.AdditionalTarget:N0} extra = ₹{newEffective:N0} total)" : "";
+        return (true, $"Monthly target for {periodMonth} set to ₹{targetRow.BaseTarget:N0}{extraNote} (₹{perMember:N0} × {activeMembers.Count} active)");
+    }
+
+    public async Task<(bool ok, string message)> SetMemberMonthlyStatusAsync(int groupId, int adminId, int groupMemberId, SetMonthlyMemberStatusDto dto)
+    {
+        if (!await IsAdminAsync(groupId, adminId)) return (false, "Only group Admin can change member active/inactive status");
+
+        var g = await _db.Groups.FirstOrDefaultAsync(x => x.Id == groupId);
+        if (g == null) return (false, "Group not found");
+
+        var groupMember = await _db.GroupMembers.FirstOrDefaultAsync(m =>
+            m.Id == groupMemberId && m.GroupId == groupId && m.Status == MemberStatus.Active);
+        if (groupMember == null) return (false, "Member not found in this group");
+
+        var periodMonth = NormalizePeriodMonth(dto.PeriodMonth);
+        var (targetRow, monthMembers) = await GetOrCreateMonthlySnapshotAsync(groupId, periodMonth, adminId, g.MonthlyPoolTarget);
+
+        var mm = monthMembers.FirstOrDefault(x => x.GroupMemberId == groupMemberId);
+        if (mm == null) return (false, "Monthly member record not found");
+
+        if (mm.IsActiveForMonth == dto.IsActive)
+        {
+            return (true, $"Member is already {(dto.IsActive ? "active" : "inactive")} for {periodMonth}");
+        }
+
+        if (!dto.IsActive && targetRow.BaseTarget > 0)
+        {
+            var remainingActive = monthMembers.Count(x => x.IsActiveForMonth && x.GroupMemberId != groupMemberId);
+            if (remainingActive == 0)
+            {
+                return (false, "Cannot deactivate the last active member while a monthly target is set.");
+            }
+        }
+
+        mm.IsActiveForMonth = dto.IsActive;
+        mm.UpdatedByUserId = adminId;
+        mm.UpdatedAt = IndianTime.Now;
+
+        RecalculateBaseShares(targetRow.BaseTarget, monthMembers);
+        await _db.SaveChangesAsync();
+
+        var memberName = (groupMember.IsAlias == true && !string.IsNullOrWhiteSpace(groupMember.AliasName))
+            ? groupMember.AliasName : (await _db.Users.Where(u => u.Id == groupMember.UserId).Select(u => u.FullName).FirstOrDefaultAsync() ?? "Member");
+
+        await _audit.LogAsync("PoolMonthlyMember", mm.Id, dto.IsActive ? "Activate" : "Deactivate",
+            new { periodMonth, groupMemberId, isActive = !dto.IsActive },
+            new { periodMonth, groupMemberId, isActive = dto.IsActive },
+            adminId, $"{(dto.IsActive ? "Activated" : "Deactivated")} {memberName} for {periodMonth}");
+
+        var activeCount = monthMembers.Count(x => x.IsActiveForMonth);
+        var perMember = activeCount > 0 ? Math.Round(targetRow.BaseTarget / activeCount, 2, MidpointRounding.AwayFromZero) : 0m;
+        return (true, $"{memberName} marked {(dto.IsActive ? "Active" : "Inactive")} for {periodMonth} — ₹{perMember:N0}/member across {activeCount} active");
+    }
+
+    public async Task<(bool ok, string message, object? result)> AddAdditionalPaymentAsync(int groupId, int adminId, int groupMemberId, AdditionalPoolPaymentDto dto)
+    {
+        if (!await IsAdminAsync(groupId, adminId)) return (false, "Only group Admin can add additional (+Pay) contributions", null);
+        if (dto.Amount <= 0) return (false, "Additional payment amount must be greater than zero", null);
+
+        var g = await _db.Groups.FirstOrDefaultAsync(x => x.Id == groupId);
+        if (g == null) return (false, "Group not found", null);
+
+        var groupMember = await _db.GroupMembers.FirstOrDefaultAsync(m =>
+            m.Id == groupMemberId && m.GroupId == groupId && m.Status == MemberStatus.Active);
+        if (groupMember == null) return (false, "Member not found in this group", null);
+
+        var periodMonth = NormalizePeriodMonth(dto.PeriodMonth);
+        var (targetRow, monthMembers) = await GetOrCreateMonthlySnapshotAsync(groupId, periodMonth, adminId, g.MonthlyPoolTarget);
+
+        var mm = monthMembers.FirstOrDefault(x => x.GroupMemberId == groupMemberId);
+        if (mm == null) return (false, "Monthly member record not found", null);
+
+        if (!mm.IsActiveForMonth)
+        {
+            return (false, "Cannot add an additional (+Pay) contribution for a member who is Inactive for this month.", null);
+        }
+
+        var memberName = (groupMember.IsAlias == true && !string.IsNullOrWhiteSpace(groupMember.AliasName))
+            ? groupMember.AliasName : (await _db.Users.Where(u => u.Id == groupMember.UserId).Select(u => u.FullName).FirstOrDefaultAsync() ?? "Member");
+
+        var note = string.IsNullOrWhiteSpace(dto.Message) ? $"Additional contribution (+Pay) - {memberName}" : dto.Message.Trim();
+
+        var contribution = new PoolContribution
+        {
+            GroupId = groupId,
+            UserId = groupMember.UserId,
+            Amount = Math.Round(dto.Amount, 2, MidpointRounding.AwayFromZero),
+            ContributedOn = IndianTime.Today,
+            PeriodMonth = periodMonth,
+            TransactionRef = "ADDITIONAL-PAY",
+            Message = note,
+            ContributionType = "Additional",
+            Status = ContributionStatus.Approved,
+            ApprovedByUserId = adminId,
+            ApprovedAt = IndianTime.Now
+        };
+
+        _db.PoolContributions.Add(contribution);
+
+        targetRow.AdditionalTarget = Math.Round(targetRow.AdditionalTarget + contribution.Amount, 2, MidpointRounding.AwayFromZero);
+        targetRow.UpdatedByUserId = adminId;
+        targetRow.UpdatedAt = IndianTime.Now;
+
+        mm.AdditionalShare = Math.Round(mm.AdditionalShare + contribution.Amount, 2, MidpointRounding.AwayFromZero);
+        mm.UpdatedByUserId = adminId;
+        mm.UpdatedAt = IndianTime.Now;
+
+        // Single SaveChangesAsync commits contribution + target increase + member share increase atomically
+        await _db.SaveChangesAsync();
+
+        var effectiveTarget = targetRow.BaseTarget + targetRow.AdditionalTarget;
+        await _audit.LogAsync("PoolContribution", contribution.Id, "AdditionalContribution", null, new
+        {
+            periodMonth,
+            groupMemberId,
+            memberUserId = groupMember.UserId,
+            amount = contribution.Amount,
+            newAdditionalTarget = targetRow.AdditionalTarget,
+            newEffectiveTarget = effectiveTarget,
+            newMemberAdditionalShare = mm.AdditionalShare
+        }, adminId, note);
+
+        return (true,
+            $"Added ₹{contribution.Amount:N0} extra (+Pay) for {memberName}. Monthly target updated to ₹{effectiveTarget:N0}.",
+            new
+            {
+                contributionId = contribution.Id,
+                amount = contribution.Amount,
+                baseMonthlyTarget = targetRow.BaseTarget,
+                additionalMonthlyTarget = targetRow.AdditionalTarget,
+                monthlyTarget = effectiveTarget,
+                memberExpectedShare = mm.BaseShare + mm.AdditionalShare
+            });
+    }
+
+    private static string NormalizePeriodMonth(string? periodMonth)
+    {
+        if (!string.IsNullOrWhiteSpace(periodMonth) && DateOnly.TryParseExact(periodMonth.Trim() + "-01", "yyyy-MM-dd", out _))
+        {
+            return periodMonth.Trim();
+        }
+        return IndianTime.CurrentMonth;
+    }
+
+    private async Task<(PoolMonthlyTarget target, List<PoolMonthlyMember> members)> GetOrCreateMonthlySnapshotAsync(
+        int groupId, string periodMonth, int adminId, decimal defaultBaseTarget)
+    {
+        var now = IndianTime.Now;
+        var target = await _db.PoolMonthlyTargets.FirstOrDefaultAsync(t => t.GroupId == groupId && t.PeriodMonth == periodMonth);
+
+        if (target == null)
+        {
+            target = new PoolMonthlyTarget
+            {
+                GroupId = groupId,
+                PeriodMonth = periodMonth,
+                BaseTarget = defaultBaseTarget,
+                AdditionalTarget = 0m,
+                UpdatedByUserId = adminId,
+                UpdatedAt = now
+            };
+            _db.PoolMonthlyTargets.Add(target);
+        }
+
+        var groupMembers = await _db.GroupMembers.Where(m => m.GroupId == groupId && m.Status == MemberStatus.Active).OrderBy(m => m.Id).ToListAsync();
+
+        var existingRows = await _db.PoolMonthlyMembers.Where(mm => mm.GroupId == groupId && mm.PeriodMonth == periodMonth).ToListAsync();
+
+        var existingByMemberId = existingRows.ToDictionary(r => r.GroupMemberId);
+        var missingIds = groupMembers.Select(m => m.Id).Where(id => !existingByMemberId.ContainsKey(id)).ToList();
+
+        var priorStatusMap = new Dictionary<int, bool>();
+        if (missingIds.Count > 0)
+        {
+            var priors = await _db.PoolMonthlyMembers
+                .AsNoTracking()
+                .Where(mm => mm.GroupId == groupId
+                          && missingIds.Contains(mm.GroupMemberId)
+                          && string.Compare(mm.PeriodMonth, periodMonth) < 0)
+                .ToListAsync();
+
+            // Carry forward each member's most recent prior month IsActiveForMonth status
+            priorStatusMap = priors
+                .GroupBy(r => r.GroupMemberId)
+                .ToDictionary(g => g.Key, g => g.OrderByDescending(x => x.PeriodMonth).First().IsActiveForMonth);
+        }
+
+        var result = new List<PoolMonthlyMember>();
+        foreach (var gm in groupMembers)
+        {
+            if (existingByMemberId.TryGetValue(gm.Id, out var row))
+            {
+                result.Add(row);
+            }
+            else
+            {
+                var carriedActive = priorStatusMap.TryGetValue(gm.Id, out var priorActive) ? priorActive : true;
+                var newRow = new PoolMonthlyMember
+                {
+                    GroupId = groupId,
+                    PeriodMonth = periodMonth,
+                    GroupMemberId = gm.Id,
+                    UserId = gm.UserId,
+                    IsActiveForMonth = carriedActive,
+                    BaseShare = 0m,
+                    AdditionalShare = 0m,
+                    UpdatedByUserId = adminId,
+                    UpdatedAt = now
+                };
+                _db.PoolMonthlyMembers.Add(newRow);
+                result.Add(newRow);
+            }
+        }
+
+        // Ensure BaseShare matches BaseTarget across currently active members
+        RecalculateBaseShares(target.BaseTarget, result);
+
+        return (target, result);
+    }
+
+    private static void RecalculateBaseShares(decimal baseTarget, List<PoolMonthlyMember> members)
+    {
+        var active = members.Where(m => m.IsActiveForMonth).OrderBy(m => m.GroupMemberId).ToList();
+        foreach (var inactive in members.Where(m => !m.IsActiveForMonth))
+        {
+            inactive.BaseShare = 0m;
+        }
+
+        if (active.Count == 0) return;
+
+        var evenShare = Math.Round(baseTarget / active.Count, 2, MidpointRounding.AwayFromZero);
+        decimal running = 0m;
+        for (int i = 0; i < active.Count; i++)
+        {
+            var share = (i == active.Count - 1)
+                ? Math.Round(baseTarget - running, 2, MidpointRounding.AwayFromZero)
+                : evenShare;
+            if (share < 0m) share = 0m;
+            active[i].BaseShare = share;
+            running += share;
+        }
     }
 
     // ───────────── LEDGER HISTORY (daily, weekly, monthly, custom) ─────────────
@@ -1337,13 +1899,14 @@ public class PoolService
                 recorderName = c.User.FullName,
                 receiptUrl = (string?)null,
                 category = (string?)null,
-                isReimbursed = true
-            })
-            .ToListAsync();
+                isReimbursed = true,
+                contributionType = c.ContributionType ?? "Regular",
+                contributedOn = c.ContributedOn.ToString("yyyy-MM-dd"),
+                rawMessage = c.Message
+            }).ToListAsync();
 
         // Fetch expenses
-        var expenseQuery = _db.PoolExpenses
-            .Where(e => e.GroupId == groupId && !e.IsVoided);
+        var expenseQuery = _db.PoolExpenses.Where(e => e.GroupId == groupId && !e.IsVoided);
 
         if (fromDate.HasValue) expenseQuery = expenseQuery.Where(e => e.ExpenseDate >= fromDate.Value);
         if (toDate.HasValue) expenseQuery = expenseQuery.Where(e => e.ExpenseDate <= toDate.Value);
@@ -1382,6 +1945,13 @@ public class PoolService
             .ToListAsync();
         var historyEditedSet = historyEditedIds.ToHashSet();
 
+        var historyEditedContribIds = await _db.AuditLogs
+            .Where(a => a.EntityName == "PoolContribution" && a.Action == "Edit")
+            .Select(a => a.EntityId)
+            .Distinct()
+            .ToListAsync();
+        var historyEditedContribSet = historyEditedContribIds.ToHashSet();
+
         var mappedExpenses = expensesRaw.Select(e =>
         {
             var recorder = userNameMap.GetValueOrDefault(e.RecordedByUserId, "Roommate");
@@ -1410,6 +1980,9 @@ public class PoolService
                 isReimbursed = e.IsReimbursed,
                 isEdited = historyEditedSet.Contains(e.Id),
                 createdAt = e.CreatedAt,
+                contributionType = (string?)null,
+                contributedOn = e.ExpenseDate.ToString("yyyy-MM-dd"),
+                rawMessage = (string?)null,
                 items = (object?)e.Items
             };
         }).ToList();
@@ -1429,7 +2002,11 @@ public class PoolService
             c.receiptUrl,
             c.category,
             c.isReimbursed,
+            isEdited = historyEditedContribSet.Contains(c.Id),
             createdAt = c.CreatedAt,
+            contributionType = (string?)c.contributionType,
+            contributedOn = c.contributedOn,
+            rawMessage = c.rawMessage,
             items = (object?)null
         })
         .Concat(mappedExpenses.Select(e => new
@@ -1447,7 +2024,11 @@ public class PoolService
             e.receiptUrl,
             e.category,
             e.isReimbursed,
+            isEdited = e.isEdited,
             createdAt = e.createdAt,
+            contributionType = (string?)e.contributionType,
+            contributedOn = e.contributedOn,
+            rawMessage = e.rawMessage,
             items = e.items
         }))
         .OrderByDescending(t => t.createdAt)

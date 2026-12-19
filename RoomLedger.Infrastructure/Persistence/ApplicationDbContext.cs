@@ -22,6 +22,8 @@ public class ApplicationDbContext : DbContext, IApplicationDbContext
     public DbSet<RecurringBill> RecurringBills => Set<RecurringBill>();
     public DbSet<BillSplit> BillSplits => Set<BillSplit>();
     public DbSet<PoolContribution> PoolContributions => Set<PoolContribution>();
+    public DbSet<PoolMonthlyTarget> PoolMonthlyTargets => Set<PoolMonthlyTarget>();
+    public DbSet<PoolMonthlyMember> PoolMonthlyMembers => Set<PoolMonthlyMember>();
     public DbSet<PoolExpense> PoolExpenses => Set<PoolExpense>();
     public DbSet<ExpenseItem> ExpenseItems => Set<ExpenseItem>();
     public DbSet<ExpenseCategory> ExpenseCategories => Set<ExpenseCategory>();
@@ -77,6 +79,8 @@ public class ApplicationDbContext : DbContext, IApplicationDbContext
         MapPrimaryKey<RecurringBill>(modelBuilder, "RecurringBillId");
         MapPrimaryKey<BillSplit>(modelBuilder, "BillSplitId");
         MapPrimaryKey<PoolContribution>(modelBuilder, "PoolContributionId");
+        MapPrimaryKey<PoolMonthlyTarget>(modelBuilder, "PoolMonthlyTargetId");
+        MapPrimaryKey<PoolMonthlyMember>(modelBuilder, "PoolMonthlyMemberId");
         MapPrimaryKey<PoolExpense>(modelBuilder, "PoolExpenseId");
         MapPrimaryKey<ExpenseItem>(modelBuilder, "ExpenseItemId");
         MapPrimaryKey<ExpenseCategory>(modelBuilder, "ExpenseCategoryId");
@@ -101,6 +105,32 @@ public class ApplicationDbContext : DbContext, IApplicationDbContext
         {
             entity.Property(e => e.PayerId).HasColumnName("PayerUserId");
             entity.Property(e => e.PayeeId).HasColumnName("PayeeUserId");
+        });
+
+        modelBuilder.Entity<PoolContribution>(entity =>
+        {
+            entity.Property(e => e.ContributionType).HasMaxLength(20).HasDefaultValue("Regular");
+        });
+
+        modelBuilder.Entity<PoolMonthlyTarget>(entity =>
+        {
+            entity.Property(e => e.PeriodMonth).HasMaxLength(7).IsRequired();
+            entity.Property(e => e.BaseTarget).HasPrecision(18, 2);
+            entity.Property(e => e.AdditionalTarget).HasPrecision(18, 2).HasDefaultValue(0m);
+            entity.HasIndex(e => new { e.GroupId, e.PeriodMonth }).IsUnique();
+            entity.HasOne<Group>().WithMany().HasForeignKey(e => e.GroupId).OnDelete(DeleteBehavior.Restrict);
+        });
+
+        modelBuilder.Entity<PoolMonthlyMember>(entity =>
+        {
+            entity.Property(e => e.PeriodMonth).HasMaxLength(7).IsRequired();
+            entity.Property(e => e.BaseShare).HasPrecision(18, 2);
+            entity.Property(e => e.AdditionalShare).HasPrecision(18, 2).HasDefaultValue(0m);
+            entity.Property(e => e.IsActiveForMonth).HasDefaultValue(true);
+            entity.HasIndex(e => new { e.GroupId, e.PeriodMonth, e.GroupMemberId }).IsUnique();
+            entity.HasIndex(e => new { e.GroupId, e.PeriodMonth });
+            entity.HasOne<Group>().WithMany().HasForeignKey(e => e.GroupId).OnDelete(DeleteBehavior.Restrict);
+            entity.HasOne<GroupMember>().WithMany().HasForeignKey(e => e.GroupMemberId).OnDelete(DeleteBehavior.Restrict);
         });
 
         modelBuilder.Entity<PaymentTransaction>(entity =>

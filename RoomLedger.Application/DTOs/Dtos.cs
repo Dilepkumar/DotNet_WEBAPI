@@ -23,7 +23,8 @@ public record ContributeDto(
     string? Message = null,
     List<int>? MemberUserIds = null,
     string? Mode = null,
-    bool AutoApprove = false);
+    bool AutoApprove = false,
+    string? PeriodMonth = null);
 public record PoolItemDto(int? CategoryId, string ItemName, decimal Amount, decimal? Quantity = 1);
 public record PoolExpenseDto(
     string Description, 
@@ -157,9 +158,24 @@ public record UpcomingBillDto(string BillName, decimal ShareAmount, int DueDay, 
 public record NotificationDto(int Id, string Title, string Message, string Type, bool IsRead, DateTime CreatedAt);
 public record ApproveContributionDto(string? Note);
 public record RejectContributionDto(string Reason);
+public record EditPoolContributionDto(
+    decimal Amount,
+    string? ContributedOn = null,
+    string? Message = null,
+    string? Reason = null);
 public record SetSharesDto(List<MemberShareDto> Shares);
 public record MemberShareDto(int? UserId, string? AliasName, decimal MonthlyShare);
-public record SetTargetDto(decimal MonthlyPoolTarget);
+public record SetTargetDto(
+    decimal MonthlyPoolTarget,
+    string? PeriodMonth = null,
+    List<int>? ActiveGroupMemberIds = null);
+public record SetMonthlyMemberStatusDto(
+    string PeriodMonth,
+    bool IsActive);
+public record AdditionalPoolPaymentDto(
+    string PeriodMonth,
+    decimal Amount,
+    string? Message = null);
 public record ReimburseOutOfPocketDto(int? TargetUserId = null, int? ExpenseId = null, string? Mode = "cash");
 public record ForgotPasswordDto([Required, EmailAddress] string Email);
 public record ResetPasswordDto(
